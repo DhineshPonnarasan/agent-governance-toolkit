@@ -1,6 +1,6 @@
 ---
 title: "AgentMesh"
-last_reviewed: 2026-12-12
+last_reviewed: 2026-12-18
 owner: agt-maintainers
 ---
 
@@ -640,7 +640,17 @@ See the repository [roadmap](../ROADMAP.md) for details.
 | Service wrapper for reward engine | `services/reward_engine/` | Core reward engine (`reward/engine.py`) is complete; service layer wrapper is a TODO |
 | Mesh control plane | `services/mesh-control-plane/` | Placeholder directory; no implementation yet |
 | Scope chain cryptographic verification | `agent-governance-python/agentmesh-integrations/langchain-agentmesh/trust.py` | Simulated verification; full cryptographic chain validation not yet implemented |
-| Audit retention & purging (AUDIT-COMPLIANCE-1.0 §22.3) | `agent-governance-rust/agentmesh` (Rust SDK) | Durable audit persistence is implemented (`AuditLogger::with_store`), but configurable retention, the 90-day default, and automatic purging are not: neither in-memory entries (bounded by `max_entries`) nor persisted records are purged. Tracked in [#4721](https://github.com/microsoft/agent-governance-toolkit/issues/4721) |
+
+### Language Parity Notes
+
+- **Audit retention & purging (AUDIT-COMPLIANCE-1.0 §22.3)** is implemented in
+  the Rust SDK: `agent-governance-rust/agentmesh` supports configurable
+  retention (90-day default), automatic purge on store open, on-demand
+  `purge_expired()`, seam-anchored chain integrity, and pre-purge archival
+  ([#4721](https://github.com/microsoft/agent-governance-toolkit/issues/4721)).
+  The Python `FileAuditSink` still rotates by file size only and has no
+  time-based retention or seam mechanism, so cross-language retention parity
+  is not yet complete.
 
 ### Integration Caveats (Dify)
 

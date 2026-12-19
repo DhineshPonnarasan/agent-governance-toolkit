@@ -22,6 +22,7 @@
 //! only ever reachable through a passing validation.
 
 use crate::types::AuditEntry;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, Write};
@@ -31,6 +32,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// Maximum number of validation cycles before repair aborts with
 /// [`PersistenceError::RepairRace`].
 pub(crate) const MAX_REPAIR_ATTEMPTS: usize = 3;
+
+/// Discriminator for a retention seam line. The value is checked on parse so
+/// a foreign object that happens to carry a `_seam` key cannot be mistaken
+/// for a chain anchor.
+pub(crate) const SEAM_MARKER: &str = "audit-seam-v1";
+
+/// Default retention period: AUDIT-COMPLIANCE-1.0 §22.3 requires 90 days.
+pub const DEFAULT_RETENTION_PERIOD: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 
 /// Default bound on a single store-lock acquisition. The lock only guards
 /// short append/repair critical sections, and `log()` sits on the governed
@@ -137,6 +146,57 @@ pub struct RestoreReport {
     pub unverified: Vec<UnverifiedQuarantine>,
 }
 
+/// Chain seam written as the first line when a retention purge removes the
+/// oldest entries (AUDIT-COMPLIANCE-1.0 §22.3).
+///
+/// `seq`/`hash` are the sequence number and hash of the last purged entry.
+/// Surviving entries keep their original `previous_hash` (the purged entry's
+/// hash) and sequence numbers, so they link to this seam exactly as they did
+/// to the entry it replaces. Verification therefore still covers the whole
+/// surviving chain without re-rooting history or renumbering entries; the
+/// retained hash is the "retain chain hashes" requirement in §22.3.
+///
+/// The remaining fields are compliance metadata: they record what was removed
+/// and under which policy, and are included in the line but not used for
+/// linkage. A seam may only appear as the first line of a store. Unknown
+/// fields are rejected so a tampered or foreign object cannot be accepted as
+/// a seam with extra smuggled content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SeamRecord {
+    /// Discriminator; always the literal `"audit-seam-v1"`.
+    #[serde(rename = "_seam")]
+    pub seam: String,
+    /// Sequence number of the last purged entry (the chain anchor).
+    pub seq: u64,
+    /// Hash of the last purged entry (retained for linkage).
+    pub hash: String,
+    /// Total number of entries purged across all retention operations.
+    pub purged_entries: u64,
+    /// Timestamp of the newest purged entry (ISO-8601 UTC).
+    pub purged_through: String,
+    /// Retention period applied, in seconds, at the time of the last purge.
+    pub retention_secs: u64,
+}
+
+/// Result of a retention purge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PurgeReport {
+    /// Entries removed from the active store by this call.
+    pub purged_entries: u64,
+    /// Anchor sequence retained in the head seam.
+    pub anchor_seq: u64,
+    /// Anchor hash retained in the head seam.
+    pub anchor_hash: String,
+    /// ISO-8601 timestamp of the newest purged entry, when any were purged.
+    pub purged_through: Option<String>,
+    /// Archive file containing the purged lines, when archival was enabled
+    /// and entries were removed. The file is synced before the store changes.
+    pub archive: Option<PathBuf>,
+    /// Store length in bytes after the purge.
+    pub store_len: u64,
+}
+
 /// Strategy for resolving a detected conflict island.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -173,6 +233,16 @@ pub struct StoreOptions {
     /// so a held lock cannot stall every governed call. Size it to the store:
     /// opening a large store holds the lock while it scans.
     pub lock_timeout: Duration,
+    /// Retention period for persisted entries (AUDIT-COMPLIANCE-1.0 §22.3).
+    /// `None` uses the 90-day default; `Some(Duration::ZERO)` disables
+    /// retention purging entirely. Expired entries are those whose age is
+    /// greater than or equal to this period.
+    pub retention_period: Option<Duration>,
+    /// When `true` (default), entries removed by a retention purge are first
+    /// exported to a sibling `.archive-<unix_ms>.jsonl` file, content-synced
+    /// before the store is rewritten. Set to `false` only when an external
+    /// cold-storage pipeline owns archival.
+    pub archive_purged: bool,
 }
 
 impl Default for StoreOptions {
@@ -181,7 +251,21 @@ impl Default for StoreOptions {
             fsync_each_write: false,
             strict_open: false,
             lock_timeout: DEFAULT_LOCK_TIMEOUT,
+            retention_period: None,
+            archive_purged: true,
         }
+    }
+}
+
+impl StoreOptions {
+    /// Effective retention period: 90 days when unset.
+    pub fn retention(&self) -> Duration {
+        self.retention_period.unwrap_or(DEFAULT_RETENTION_PERIOD)
+    }
+
+    /// Whether retention purging is enabled for this store.
+    pub fn retention_enabled(&self) -> bool {
+        !self.retention().is_zero()
     }
 }
 
@@ -454,6 +538,9 @@ pub(crate) struct ScannedLine {
 pub(crate) struct ScanResult {
     pub file_len: u64,
     pub state: ScanState,
+    /// Retention seam at the head of the store, when present. It supplies the
+    /// anchor `(hash, seq)` the first entry links to.
+    pub seam: Option<SeamRecord>,
     /// All self-consistent entries in file order, each classified.
     pub lines: Vec<ScannedLine>,
 }
@@ -516,19 +603,35 @@ pub(crate) fn read_store(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
 ///   members when they descend from the island tip, and are accepted when they
 ///   chain from the accepted tip instead (membership by descent, not seq occupancy).
 pub(crate) fn scan_bytes(bytes: &[u8]) -> ScanResult {
+    // Build partial results through one helper so every early-return path
+    // carries the seam and cannot accidentally drop it.
+    fn result(
+        file_len: u64,
+        state: ScanState,
+        seam: Option<SeamRecord>,
+        lines: Vec<ScannedLine>,
+    ) -> ScanResult {
+        ScanResult {
+            file_len,
+            state,
+            seam,
+            lines,
+        }
+    }
+
     let file_len = bytes.len() as u64;
     if bytes.is_empty() {
         // Zero-length file: a valid empty store.
-        return ScanResult {
-            file_len,
-            state: ScanState::Healthy,
-            lines: Vec::new(),
-        };
+        return result(file_len, ScanState::Healthy, None, Vec::new());
     }
 
     let mut lines: Vec<ScannedLine> = Vec::new();
+    let mut seam: Option<SeamRecord> = None;
     let mut accepted_tip: Option<(String, u64)> = None; // (hash, seq)
     let mut island_root: Option<usize> = None;
+    let corrupt = |at: usize, seam: Option<SeamRecord>, lines: Vec<ScannedLine>| {
+        result(file_len, ScanState::Corrupt { at: at as u64 }, seam, lines)
+    };
 
     let mut line_start: usize = 0;
     while line_start < bytes.len() {
@@ -537,15 +640,7 @@ pub(crate) fn scan_bytes(bytes: &[u8]) -> ScanResult {
             // A final line without its trailing newline is a torn write:
             // appending to it would join two entries into one unparseable
             // line. Fail closed so repair quarantines it.
-            None => {
-                return ScanResult {
-                    file_len,
-                    state: ScanState::Corrupt {
-                        at: line_start as u64,
-                    },
-                    lines,
-                }
-            }
+            None => return corrupt(line_start, seam, lines),
         };
         let raw = &bytes[line_start..rel];
         let end = if rel < bytes.len() {
@@ -560,54 +655,47 @@ pub(crate) fn scan_bytes(bytes: &[u8]) -> ScanResult {
                 break; // trailing newline: no more lines
             }
             // Blank line inside the file: damage.
-            return ScanResult {
-                file_len,
-                state: ScanState::Corrupt {
-                    at: line_start as u64,
-                },
-                lines,
-            };
+            return corrupt(line_start, seam, lines);
+        }
+
+        // A retention seam is only valid as the very first line. It supplies
+        // the tip the surviving entries link to, standing in for the purged
+        // prefix with the same hash/sequence continuity.
+        if is_seam_line(raw) {
+            if line_start != 0 || seam.is_some() {
+                return corrupt(line_start, seam, lines);
+            }
+            match parse_seam(raw) {
+                Ok(record) => {
+                    accepted_tip = Some((record.hash.clone(), record.seq));
+                    seam = Some(record);
+                }
+                Err(_) => return corrupt(line_start, seam, lines),
+            }
+            line_start = rel + 1;
+            continue;
         }
 
         let entry: AuditEntry = match serde_json::from_slice(raw) {
             Ok(entry) => entry,
-            Err(_) => {
-                return ScanResult {
-                    file_len,
-                    state: ScanState::Corrupt {
-                        at: line_start as u64,
-                    },
-                    lines,
-                };
-            }
+            Err(_) => return corrupt(line_start, seam, lines),
         };
 
         // Self-consistency: the entry must hash to its recorded hash.
         if entry_hash(&entry) != entry.hash {
-            return ScanResult {
-                file_len,
-                state: ScanState::Corrupt {
-                    at: line_start as u64,
-                },
-                lines,
-            };
+            return corrupt(line_start, seam, lines);
         }
 
         let role = match accepted_tip {
             None => {
                 // The store is append-only and is only ever rewritten to a
                 // valid prefix, so the first line must be the genesis entry:
-                // sequence 0 with an empty previous hash. Anything else means
-                // the head lines were deleted (or the file replaced); fail
-                // closed as truncation instead of trusting an arbitrary root.
+                // sequence 0 with an empty previous hash (unless a retention
+                // seam established an anchor above). Anything else means the
+                // head lines were deleted (or the file replaced); fail closed
+                // as truncation instead of trusting an arbitrary root.
                 if entry.seq != 0 || !entry.previous_hash.is_empty() {
-                    return ScanResult {
-                        file_len,
-                        state: ScanState::Corrupt {
-                            at: line_start as u64,
-                        },
-                        lines,
-                    };
+                    return corrupt(line_start, seam, lines);
                 }
                 LineRole::Accepted
             }
@@ -649,11 +737,7 @@ pub(crate) fn scan_bytes(bytes: &[u8]) -> ScanResult {
         Some(root) => ScanState::Conflicted { root },
         None => ScanState::Healthy,
     };
-    ScanResult {
-        file_len,
-        state,
-        lines,
-    }
+    result(file_len, state, seam, lines)
 }
 
 /// Convenience wrapper: read and scan the store file.
@@ -662,10 +746,336 @@ pub(crate) fn scan_store(path: &Path) -> std::io::Result<ScanResult> {
         None => ScanResult {
             file_len: 0,
             state: ScanState::Missing,
+            seam: None,
             lines: Vec::new(),
         },
         Some(bytes) => scan_bytes(&bytes),
     })
+}
+
+// ───────────────────── Retention seams and purging ────────────────────────
+
+/// Cheap discriminator check for a serialized retention seam line.
+///
+/// Audit entries always serialize with `"seq"` first, so this prefix cannot
+/// match an entry whose agent/action text happens to contain `_seam`.
+pub fn is_seam_line(raw: &[u8]) -> bool {
+    raw.starts_with(b"{\"_seam\"")
+}
+
+fn parse_seam(raw: &[u8]) -> Result<SeamRecord, PersistenceError> {
+    let record: SeamRecord = serde_json::from_slice(raw)
+        .map_err(|err| PersistenceError::Store(format!("invalid retention seam: {err}")))?;
+    if record.seam != SEAM_MARKER {
+        return Err(PersistenceError::Store(format!(
+            "unknown retention seam marker '{}'",
+            record.seam
+        )));
+    }
+    // Entry hashes are canonical lowercase hex (`audit::hex_encode`); an
+    // uppercase or non-hex anchor can never be a hash this SDK produced.
+    if record.hash.len() != 64
+        || !record
+            .hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(PersistenceError::Store(
+            "retention seam hash is not a 64-character lowercase SHA-256 hex digest".to_string(),
+        ));
+    }
+    // Genesis-rooted invariant: purging only ever removes a contiguous
+    // accepted prefix seq 0..=anchor, exactly once each, so the cumulative
+    // count must be anchor_seq + 1. A mismatch means the metadata (or the
+    // anchor seq itself) was edited or the line was not produced by a purge.
+    match record.seq.checked_add(1) {
+        Some(expected) if record.purged_entries == expected => {}
+        _ => {
+            return Err(PersistenceError::Store(
+                "retention seam purged_entries does not match its anchor sequence".to_string(),
+            ))
+        }
+    }
+    if parse_iso8601_utc(&record.purged_through).is_none() {
+        return Err(PersistenceError::Store(
+            "retention seam purged_through is not a canonical ISO-8601 UTC timestamp".to_string(),
+        ));
+    }
+    if record.retention_secs == 0 {
+        return Err(PersistenceError::Store(
+            "retention seam retention_secs must be positive".to_string(),
+        ));
+    }
+    Ok(record)
+}
+
+pub(crate) fn serialize_seam(record: &SeamRecord) -> Result<Vec<u8>, PersistenceError> {
+    serde_json::to_vec(record)
+        .map_err(|err| PersistenceError::Store(format!("cannot serialize retention seam: {err}")))
+}
+
+/// Days from 1970-01-01 to a civil date (Howard Hinnant's algorithm), the
+/// inverse of the formatter in `audit.rs`. Kept here so the store module can
+/// age entries without a date/time dependency.
+fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = i64::from(month) + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
+/// Parse the fixed ISO-8601 UTC timestamp written by `AuditLogger`
+/// (`YYYY-MM-DDTHH:MM:SSZ`). Returns `None` for any other representation so
+/// an undatable entry is never purged.
+fn parse_iso8601_utc(value: &str) -> Option<SystemTime> {
+    let b = value.as_bytes();
+    if b.len() != 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || b[19] != b'Z'
+        || !b[..4].iter().all(u8::is_ascii_digit)
+        || !b[5..7].iter().all(u8::is_ascii_digit)
+        || !b[8..10].iter().all(u8::is_ascii_digit)
+        || !b[11..13].iter().all(u8::is_ascii_digit)
+        || !b[14..16].iter().all(u8::is_ascii_digit)
+        || !b[17..19].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let number = |from: usize, to: usize| -> Option<u64> {
+        std::str::from_utf8(&b[from..to]).ok()?.parse().ok()
+    };
+    let year = number(0, 4)? as i64;
+    let month = number(5, 7)? as u32;
+    let day = number(8, 10)? as u32;
+    let hour = number(11, 13)?;
+    let minute = number(14, 16)?;
+    let second = number(17, 19)?;
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    // Reject impossible calendar dates (e.g. Feb 30) instead of silently
+    // aging them to a neighbouring day.
+    let days = days_from_civil(year, month, day)?;
+    // Our formatter round-trips days_from_civil; a date that normalizes to a
+    // different day was invalid on input.
+    let normalized = days_since_epoch_to_ymd(days)?;
+    if normalized != (year, month, day) {
+        return None;
+    }
+    let time_of_day = (hour as i64)
+        .checked_mul(3600)?
+        .checked_add((minute as i64) * 60)?
+        .checked_add(second as i64)?;
+    let seconds = days.checked_mul(86_400)?.checked_add(time_of_day)?;
+    if seconds < 0 {
+        return Some(UNIX_EPOCH); // pre-epoch timestamps are maximally expired
+    }
+    UNIX_EPOCH.checked_add(Duration::from_secs(seconds as u64))
+}
+
+/// Inverse of [`days_from_civil`], used only to validate calendar dates.
+fn days_since_epoch_to_ymd(days: i64) -> Option<(i64, u32, u32)> {
+    let z = days.checked_add(719_468)?;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    Some((if month <= 2 { y + 1 } else { y }, month, day))
+}
+
+/// `(part, final)` archival paths for timestamp `ts`:
+/// `<store>.archive-<unix_ms>.jsonl.part` staged, then renamed to
+/// `<store>.archive-<unix_ms>.jsonl` once complete and synced, so a partial
+/// archive is never mistaken for a complete one.
+fn archive_candidates(store: &Path, ts: u64) -> (PathBuf, PathBuf) {
+    let file_name = store
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "store".to_string());
+    let parent = store
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let final_path = parent.join(format!("{file_name}.archive-{ts}.jsonl"));
+    let mut part_os = final_path.as_os_str().to_os_string();
+    part_os.push(".part");
+    (PathBuf::from(part_os), final_path)
+}
+
+/// Write `lines` (raw JSONL bytes, each including its newline) to a fresh
+/// archive file: stage under `.part` with `create_new`, content-sync,
+/// directory-sync, rename to the final name, directory-sync. A failure
+/// leaves at most a `.part` orphan (never a complete-looking final file)
+/// and the store untouched; a `create_new` collision (concurrent creator
+/// or a pre-planted name) bumps the timestamp and retries.
+fn write_archive(store: &Path, lines: &[ScannedLine], now_ms: u64) -> std::io::Result<PathBuf> {
+    let mut ts = now_ms;
+    loop {
+        let (part_path, final_path) = archive_candidates(store, ts);
+        if final_path.exists() || part_path.exists() {
+            ts = ts.saturating_add(1);
+            continue;
+        }
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        let mut file = match open_secure(&part_path, &mut options) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                ts = ts.saturating_add(1);
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        for line in lines {
+            file.write_all(&line.raw)?;
+        }
+        file.sync_all()?;
+        drop(file);
+        sync_parent_dir(store);
+        std::fs::rename(&part_path, &final_path)?;
+        sync_parent_dir(store);
+        return Ok(final_path);
+    }
+}
+
+/// Purge entries older than `retention` from `store`.
+///
+/// The caller must hold the sidecar lock. Only a contiguous, on-disk prefix
+/// of the accepted chain is eligible; an undatable timestamp stops the scan
+/// so nothing is removed on ambiguous evidence. Purged lines are archived
+/// (content-synced) before an atomic rewrite installs a head
+/// [`SeamRecord`] plus the surviving raw lines.
+///
+/// A damaged or conflicted store is refused without mutation. `Ok(None)`
+/// means nothing was expired (or the store does not exist yet).
+pub(crate) fn purge_store(
+    store: &Path,
+    retention: Duration,
+    now: SystemTime,
+    archive: bool,
+) -> Result<Option<PurgeReport>, PersistenceError> {
+    if retention.is_zero() {
+        return Ok(None);
+    }
+    let bytes = match read_store(store)? {
+        Some(bytes) => bytes,
+        None => return Ok(None),
+    };
+    let scan = scan_bytes(&bytes);
+    match scan.state {
+        ScanState::Missing => return Ok(None),
+        ScanState::Corrupt { at } => {
+            return Err(PersistenceError::RepairRequired {
+                detail: format!(
+                    "audit store is damaged at offset {at}; repair before retention purging"
+                ),
+            })
+        }
+        ScanState::Conflicted { .. } => {
+            return Err(PersistenceError::ConflictUnresolved {
+                conflicts: scan
+                    .lines
+                    .iter()
+                    .filter(|line| line.role == LineRole::Island)
+                    .map(|line| line.entry.clone())
+                    .collect(),
+            })
+        }
+        ScanState::Healthy => {}
+    }
+
+    // Only an on-disk prefix can be purged; stop at the first survivor, the
+    // first island entry, or an entry whose timestamp cannot be interpreted.
+    let mut kept_from = 0usize;
+    let mut anchor: Option<(u64, String, String)> = None; // (seq, hash, timestamp)
+    for (index, line) in scan.lines.iter().enumerate() {
+        if line.role != LineRole::Accepted {
+            break;
+        }
+        let Some(logged_at) = parse_iso8601_utc(&line.entry.timestamp) else {
+            break;
+        };
+        let expired = logged_at
+            .checked_add(retention)
+            .map(|deadline| deadline <= now)
+            .unwrap_or(false);
+        if !expired {
+            break;
+        }
+        kept_from = index + 1;
+        anchor = Some((
+            line.entry.seq,
+            line.entry.hash.clone(),
+            line.entry.timestamp.clone(),
+        ));
+    }
+    let Some((anchor_seq, anchor_hash, purged_through)) = anchor else {
+        return Ok(None);
+    };
+    let purged_count = kept_from as u64;
+
+    let now_ms = unix_millis_now();
+    let archive_path = if archive {
+        Some(write_archive(store, &scan.lines[..kept_from], now_ms)?)
+    } else {
+        None
+    };
+
+    // Accumulate the prior purge count so the seam remains a complete record
+    // of how much history was removed across successive purges.
+    let prior_purged = scan.seam.as_ref().map(|s| s.purged_entries).unwrap_or(0);
+    let mut seam_line = serialize_seam(&SeamRecord {
+        seam: SEAM_MARKER.to_string(),
+        seq: anchor_seq,
+        hash: anchor_hash.clone(),
+        purged_entries: prior_purged.saturating_add(purged_count),
+        purged_through: purged_through.clone(),
+        // Round sub-second periods up so the recorded value is never the
+        // misleading 0 that `parse_seam` rejects.
+        retention_secs: retention
+            .as_secs()
+            .saturating_add(u64::from(retention.subsec_nanos() > 0)),
+    })?;
+    seam_line.push(b'\n');
+
+    let mut new_bytes = seam_line;
+    for line in &scan.lines[kept_from..] {
+        new_bytes.extend_from_slice(&line.raw);
+    }
+
+    // Validate the post-image before mutating anything on disk. A failure here
+    // leaves both the store and the archive intact (the archive is preserved
+    // as evidence and reported only on success; on error it is left on disk
+    // for the operator).
+    if !matches!(scan_bytes(&new_bytes).state, ScanState::Healthy) {
+        return Err(PersistenceError::Store(
+            "retention purge produced an invalid store; nothing was rewritten".to_string(),
+        ));
+    }
+    rewrite_store(store, &new_bytes)?;
+
+    Ok(Some(PurgeReport {
+        purged_entries: purged_count,
+        anchor_seq,
+        anchor_hash,
+        purged_through: Some(purged_through),
+        archive: archive_path,
+        store_len: new_bytes.len() as u64,
+    }))
 }
 
 // ─────────────────────────── Quarantine artifacts ─────────────────────────
@@ -982,7 +1392,15 @@ fn head_is_missing(bytes: &[u8]) -> bool {
         .iter()
         .position(|&b| b == b'\n')
         .unwrap_or(bytes.len());
-    match serde_json::from_slice::<AuditEntry>(&bytes[..end]) {
+    let first = &bytes[..end];
+    // A retention seam is a legitimate head: its anchor stands in for the
+    // purged prefix. A *damaged* seam is not repairable by truncation — the
+    // anchor is the only evidence linking the surviving chain — so refuse
+    // just as for a deleted genesis line.
+    if is_seam_line(first) {
+        return true;
+    }
+    match serde_json::from_slice::<AuditEntry>(first) {
         Ok(entry) => entry.seq != 0 || !entry.previous_hash.is_empty(),
         // Unparseable first line: an ordinary torn write, repairable.
         Err(_) => false,
@@ -1212,10 +1630,46 @@ fn restart_capture(
     }
 }
 
-/// Atomically rewrite the store with `new_bytes` (conflict `Discard` only).
+/// Process-local counter making rewrite temp names collision-resistant
+/// across retries within the same millisecond and PID.
+static REWRITE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Best-effort removal of stale rewrite temp files for `store` in its
+/// directory. Callers hold the sidecar lock, and a live rewrite holds that
+/// lock for its whole lifetime, so any temp found here belongs to a crashed
+/// or failed earlier rewrite. Symlinks and directories are left alone.
+fn sweep_stale_rewrite_tmps(store: &Path, file_name: &str) {
+    let parent = store
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let prefix = format!(".{file_name}.rewrite-");
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(&prefix) || !name.ends_with(".tmp") {
+            continue;
+        }
+        let path = entry.path();
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_file() => {
+                let _ = std::fs::remove_file(&path);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Atomically rewrite the store with `new_bytes` (retention purge and
+/// conflict `Discard`). Callers hold the sidecar lock.
 ///
 /// Temp file → content sync → rename over the store → directory fsync, so a
-/// crash leaves either the old or the new store, never a torn mix.
+/// crash leaves either the old or the new store, never a torn mix. The temp
+/// name carries PID + millisecond + a process counter so a leftover from a
+/// crashed attempt can never block a retry, and every failure path after
+/// creation removes the temp file.
 pub(crate) fn rewrite_store(store: &Path, new_bytes: &[u8]) -> std::io::Result<()> {
     let file_name = store
         .file_name()
@@ -1231,13 +1685,35 @@ pub(crate) fn rewrite_store(store: &Path, new_bytes: &[u8]) -> std::io::Result<(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let tmp = parent.join(format!(".{file_name}.rewrite-{}.tmp", std::process::id()));
-    let mut options = OpenOptions::new();
-    options.create_new(true).write(true);
-    let mut file = open_secure(&tmp, &mut options)?;
-    file.write_all(new_bytes)?;
-    file.sync_all()?;
+    sweep_stale_rewrite_tmps(store, &file_name);
+
+    // Create the temp file, retrying with a fresh counter value if the
+    // (already unlikely) name collides with a leftover or a racing creator.
+    let (tmp, mut file) = loop {
+        let seq = REWRITE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = parent.join(format!(
+            ".{file_name}.rewrite-{}-{}-{}.tmp",
+            std::process::id(),
+            unix_millis_now(),
+            seq
+        ));
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        match open_secure(&candidate, &mut options) {
+            Ok(file) => break (candidate, file),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
+    let staged = (|| -> std::io::Result<()> {
+        file.write_all(new_bytes)?;
+        file.sync_all()
+    })();
     drop(file);
+    if let Err(err) = staged {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
     if let Err(err) = std::fs::rename(&tmp, store) {
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
@@ -1293,5 +1769,186 @@ pub(crate) fn sync_parent_dir(path: &Path) {
     #[cfg(not(unix))]
     {
         let _ = path;
+    }
+}
+
+#[cfg(test)]
+mod retention_tests {
+    use super::*;
+
+    fn sample_seam() -> SeamRecord {
+        SeamRecord {
+            seam: SEAM_MARKER.to_string(),
+            seq: 40,
+            hash: "ab".repeat(32),
+            purged_entries: 41,
+            purged_through: "2026-12-18T00:00:00Z".to_string(),
+            retention_secs: DEFAULT_RETENTION_PERIOD.as_secs(),
+        }
+    }
+
+    fn sample_entry(seq: u64, previous_hash: String) -> AuditEntry {
+        let mut entry = AuditEntry {
+            seq,
+            timestamp: "2026-12-18T00:00:00Z".to_string(),
+            agent_id: "agent".to_string(),
+            action: "a".to_string(),
+            decision: "allow".to_string(),
+            previous_hash,
+            hash: String::new(),
+            skill_audit_metadata: None,
+        };
+        entry.hash = entry_hash(&entry);
+        entry
+    }
+
+    #[test]
+    fn seam_prefix_cannot_match_an_audit_entry() {
+        let entry = sample_entry(0, String::new());
+        let line = serde_json::to_vec(&entry).unwrap();
+        assert!(!is_seam_line(&line));
+        let seam = sample_seam();
+        let line = serde_json::to_vec(&seam).unwrap();
+        assert!(is_seam_line(&line));
+    }
+
+    #[test]
+    fn seam_parser_rejects_unknown_marker_and_malformed_hash() {
+        let line = serde_json::to_vec(&sample_seam()).unwrap();
+        assert!(parse_seam(&line).is_ok());
+
+        let mut bad = sample_seam();
+        bad.seam = "something-else".to_string();
+        let line = serde_json::to_vec(&bad).unwrap();
+        assert!(parse_seam(&line).is_err());
+
+        let mut bad = sample_seam();
+        bad.hash = "short".to_string();
+        let line = serde_json::to_vec(&bad).unwrap();
+        assert!(parse_seam(&line).is_err());
+
+        assert!(parse_seam(b"{\"_seam\": not json").is_err());
+    }
+
+    #[test]
+    fn seam_parser_rejects_noncanonical_metadata() {
+        // Uppercase hex is not a hash this SDK produces (canonical lowercase).
+        let mut bad = sample_seam();
+        bad.hash = "AB".repeat(32);
+        let line = serde_json::to_vec(&bad).unwrap();
+        assert!(
+            parse_seam(&line).is_err(),
+            "uppercase hash must be rejected"
+        );
+
+        // Cumulative count must satisfy purged_entries == seq + 1.
+        let mut bad = sample_seam();
+        bad.purged_entries = 40;
+        let line = serde_json::to_vec(&bad).unwrap();
+        assert!(
+            parse_seam(&line).is_err(),
+            "count/seq mismatch must be rejected"
+        );
+
+        // purged_through must be a canonical timestamp.
+        let mut bad = sample_seam();
+        bad.purged_through = "2026-02-30T00:00:00Z".to_string();
+        let line = serde_json::to_vec(&bad).unwrap();
+        assert!(
+            parse_seam(&line).is_err(),
+            "invalid calendar date must be rejected"
+        );
+
+        // Unknown fields are rejected, not silently ignored.
+        let extra = format!(
+            "{{\"_seam\":\"audit-seam-v1\",\"seq\":0,\"hash\":\"{}\",\
+             \"purged_entries\":1,\"purged_through\":\"2026-12-18T00:00:00Z\",\
+             \"retention_secs\":60,\"unexpected\":true}}",
+            "ab".repeat(32)
+        );
+        assert!(
+            parse_seam(extra.as_bytes()).is_err(),
+            "unknown field must be rejected"
+        );
+    }
+
+    #[test]
+    fn timestamp_parser_accepts_canonical_form_and_rejects_bad_dates() {
+        let parsed = parse_iso8601_utc("2026-12-18T06:03:47Z").expect("valid timestamp");
+        let secs = parsed.duration_since(UNIX_EPOCH).unwrap().as_secs();
+        // 2026-12-18 is day 20,805 since the epoch.
+        assert_eq!(secs, 20_805 * 86_400 + 6 * 3600 + 3 * 60 + 47);
+        assert!(
+            parse_iso8601_utc("2024-02-29T00:00:00Z").is_some(),
+            "leap day"
+        );
+        assert!(
+            parse_iso8601_utc("2026-02-30T00:00:00Z").is_none(),
+            "invalid day"
+        );
+        assert!(
+            parse_iso8601_utc("2026-13-01T00:00:00Z").is_none(),
+            "invalid month"
+        );
+        assert!(
+            parse_iso8601_utc("2026-12-18T24:00:00Z").is_none(),
+            "invalid hour"
+        );
+        assert!(
+            parse_iso8601_utc("2026-12-18T06:03:47").is_none(),
+            "missing Z"
+        );
+    }
+
+    #[test]
+    fn scan_links_a_surviving_entry_to_the_head_seam() {
+        let seam = sample_seam();
+        let entry = sample_entry(seam.seq + 1, seam.hash.clone());
+        let bytes = format!(
+            "{}\n{}\n",
+            serde_json::to_string(&seam).unwrap(),
+            serde_json::to_string(&entry).unwrap()
+        );
+        let scan = scan_bytes(bytes.as_bytes());
+        assert_eq!(scan.state, ScanState::Healthy);
+        assert_eq!(scan.seam.as_ref().unwrap().hash, seam.hash);
+        assert_eq!(scan.lines.len(), 1);
+        assert_eq!(scan.lines[0].role, LineRole::Accepted);
+
+        // Breaking the link to the seam is a conflict, not a valid chain.
+        let forked = sample_entry(entry.seq, "cd".repeat(32));
+        let bytes = format!(
+            "{}\n{}\n",
+            serde_json::to_string(&seam).unwrap(),
+            serde_json::to_string(&forked).unwrap()
+        );
+        assert!(matches!(
+            scan_bytes(bytes.as_bytes()).state,
+            ScanState::Conflicted { .. }
+        ));
+    }
+
+    #[test]
+    fn seam_only_store_is_a_valid_empty_chain() {
+        let bytes = format!("{}\n", serde_json::to_string(&sample_seam()).unwrap());
+        let scan = scan_bytes(bytes.as_bytes());
+        assert_eq!(scan.state, ScanState::Healthy);
+        assert!(scan.lines.is_empty());
+        assert!(scan.seam.is_some());
+    }
+
+    #[test]
+    fn seam_outside_the_head_is_corrupt() {
+        let seam = sample_seam();
+        let entry = sample_entry(0, String::new());
+        let bytes = format!(
+            "{}\n{}\n",
+            serde_json::to_string(&entry).unwrap(),
+            serde_json::to_string(&seam).unwrap()
+        );
+        assert!(matches!(
+            scan_bytes(bytes.as_bytes()).state,
+            ScanState::Corrupt { .. }
+        ));
     }
 }

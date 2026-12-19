@@ -205,6 +205,35 @@ fn audit_tail_reads_jsonl_store() {
 }
 
 #[test]
+fn audit_tail_skips_retention_seam_line() {
+    // Given: a purged store whose first line is a retention seam, not an entry.
+    let tmp = TempDir::new().unwrap();
+    let array: Vec<serde_json::Value> = serde_json::from_str(&audit_json(3)).unwrap();
+    let seam = serde_json::json!({
+        "_seam": "audit-seam-v1",
+        "seq": 0,
+        "hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "purged_entries": 1,
+        "purged_through": "2026-05-22T00:00:00Z",
+        "retention_secs": 7_776_000u64,
+    });
+    let jsonl = format!(
+        "{}\n{}",
+        seam,
+        array.iter().map(|e| format!("{e}\n")).collect::<String>()
+    );
+    let path = write_fixture(&tmp, "audit.jsonl", &jsonl);
+
+    // When/Then: the seam is ignored and every real entry is still readable.
+    agentmesh()
+        .args(["audit", "tail", &path])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("agent-0"))
+        .stdout(predicate::str::contains("agent-2"));
+}
+
+#[test]
 fn audit_tail_malformed_jsonl_exit1() {
     // Given: a JSONL file whose second line is not an entry.
     let tmp = TempDir::new().unwrap();

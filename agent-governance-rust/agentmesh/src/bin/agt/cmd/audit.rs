@@ -14,6 +14,7 @@
 
 use std::fs;
 
+use agentmesh::audit::is_seam_line;
 use agentmesh::types::AuditEntry;
 
 use crate::cli::{AuditCommand, AuditFormat};
@@ -29,7 +30,8 @@ pub fn run(cmd: AuditCommand) -> Result<(), CliError> {
 /// Read and deserialize an audit log file, mapping IO/parse errors to fail-closed.
 ///
 /// Accepts the `export_json` array and the durable store's JSONL form (one
-/// `AuditEntry` per line, blank lines ignored).
+/// `AuditEntry` per line, blank lines and retention seam lines ignored). A
+/// seam carries the anchor of a purged prefix, not a readable audit entry.
 fn load(path: &str) -> Result<Vec<AuditEntry>, CliError> {
     let data = fs::read_to_string(path)
         .map_err(|err| CliError::failure(format!("cannot read audit file '{path}': {err}")))?;
@@ -43,7 +45,7 @@ fn load(path: &str) -> Result<Vec<AuditEntry>, CliError> {
     }
     let mut entries = Vec::new();
     for (index, line) in data.lines().enumerate() {
-        if line.trim().is_empty() {
+        if line.trim().is_empty() || is_seam_line(line.as_bytes()) {
             continue;
         }
         let entry = serde_json::from_str::<AuditEntry>(line).map_err(|err| {

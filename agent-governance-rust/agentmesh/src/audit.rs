@@ -4,8 +4,8 @@
 //! Append-only hash-chain audit log with SHA-256 integrity verification.
 
 use crate::audit_store::{
-    append_line_durable_dir, capture_tail, entry_hash, read_store, repair_store, rewrite_store,
-    scan_bytes, LineRole, SidecarLock,
+    append_line_durable_dir, capture_tail, entry_hash, purge_store, read_store, repair_store,
+    rewrite_store, scan_bytes, serialize_seam, LineRole, SidecarLock,
 };
 use crate::skill_audit::{
     build_skill_audit_metadata, SkillAuditMetadata, TrustedSkillMetadataSource,
@@ -21,9 +21,9 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use crate::audit_store::{
-    ArtifactOrigin, ConflictResolution, EntryStatus, NotAllocatedReason, PersistenceError,
-    PersistenceMode, RestoreReport, StoreOptions, UnverifiedQuarantine, UnverifiedReason,
-    VerifiedQuarantine,
+    is_seam_line, ArtifactOrigin, ConflictResolution, EntryStatus, NotAllocatedReason,
+    PersistenceError, PersistenceMode, PurgeReport, RestoreReport, SeamRecord, StoreOptions,
+    UnverifiedQuarantine, UnverifiedReason, VerifiedQuarantine, DEFAULT_RETENTION_PERIOD,
 };
 
 /// Hash bridge for the store module (single canonical implementation).
@@ -364,13 +364,49 @@ impl AuditLogger {
             }
         }
 
-        Ok(Self {
+        let logger = Self {
             state: Mutex::new(state),
             max_entries: max.or(Some(Self::DEFAULT_MAX_ENTRIES)),
             persistence: Some(config),
             lock_retry_at: AtomicU64::new(0),
             lock_backoff: AtomicU64::new(Self::INITIAL_LOCK_BACKOFF_MS),
-        })
+        };
+        // Automatic retention trigger: purge expired entries on open, under
+        // the sidecar lock. A purge failure on an otherwise healthy store
+        // (archive/rewrite/lock I/O) fails the constructor instead of
+        // silently returning a healthy logger with expired records still in
+        // place. Stores already damaged or conflicted at load keep the
+        // existing non-strict fail-closed open (entries stay `Pending`,
+        // `verify()` is `false` until repair); `strict_open` already returned
+        // above for those, and fails here for any purge error. Operators can
+        // schedule `purge_expired()` for long-running processes.
+        if logger
+            .persistence
+            .as_ref()
+            .is_some_and(|c| c.options.retention_enabled())
+        {
+            if let Err(err) = logger.purge_at(SystemTime::now()) {
+                let strict = logger
+                    .persistence
+                    .as_ref()
+                    .is_some_and(|c| c.options.strict_open);
+                let already_fail_closed = {
+                    let state = logger.lock_state();
+                    state.store_broken.is_some() || !state.conflict_island.is_empty()
+                };
+                let preserve_fail_closed_open = !strict
+                    && already_fail_closed
+                    && matches!(
+                        err,
+                        PersistenceError::RepairRequired { .. }
+                            | PersistenceError::ConflictUnresolved { .. }
+                    );
+                if !preserve_fail_closed_open {
+                    return Err(err);
+                }
+            }
+        }
+        Ok(logger)
     }
 
     /// Rebuild the in-memory window from a full chain (disk entries plus any
@@ -386,8 +422,13 @@ impl AuditLogger {
             .count();
         // The seam is the last evicted entry's hash. Deriving it from the
         // first surviving entry would lose it when the whole window is
-        // evicted (max == 0), breaking the chain across a restart.
-        state.seam_hash = (evict_count > 0).then(|| chain[evict_count - 1].hash.clone());
+        // evicted (max == 0), breaking the chain across a restart. When no
+        // in-memory eviction happens, an existing seam is preserved: a
+        // retention purge may already have anchored the chain at an older
+        // hash that is no longer represented by any window entry.
+        if evict_count > 0 {
+            state.seam_hash = Some(chain[evict_count - 1].hash.clone());
+        }
         state.entries = chain.into_iter().skip(evict_count).collect();
     }
 
@@ -451,10 +492,21 @@ impl AuditLogger {
             }
         }
 
+        // A retention seam at the head stands in for the purged prefix. It is
+        // the tip when no surviving entry is on disk, and it anchors the first
+        // surviving entry's link in exactly the same way a purged entry did.
+        let seam_tip = scan.seam.as_ref().map(|s| (s.hash.clone(), s.seq));
+        let effective_tip = chain
+            .last()
+            .map(|l| (l.hash.clone(), l.seq))
+            .or_else(|| seam_tip.clone());
+        if let Some(seam) = &scan.seam {
+            state.seam_hash = Some(seam.hash.clone());
+        }
+
         // Re-classify the current memory chain against the fresh disk view.
         let mem_entries = std::mem::take(&mut state.entries);
         let prior_island = std::mem::take(&mut state.conflict_island);
-        let disk_last = chain.last().cloned();
         let mut island: Vec<AuditEntry> = disk_island;
         for e in prior_island {
             if !chain.iter().any(|d| d.seq == e.seq && d.hash == e.hash)
@@ -469,7 +521,11 @@ impl AuditLogger {
             if chain.iter().any(|d| d.seq == e.seq && d.hash == e.hash) {
                 continue; // already represented on disk
             }
-            if disk_last.as_ref().map(|l| e.seq <= l.seq).unwrap_or(false) {
+            if effective_tip
+                .as_ref()
+                .map(|(_, seq)| e.seq <= *seq)
+                .unwrap_or(false)
+            {
                 island.push(e); // same seq on disk with different content: fork
             } else {
                 pending_entries.push(e);
@@ -477,8 +533,7 @@ impl AuditLogger {
         }
 
         // Revalidate pending entries in chain order against the accepted tip.
-        let mut expected: Option<(String, u64)> =
-            disk_last.as_ref().map(|l| (l.hash.clone(), l.seq));
+        let mut expected: Option<(String, u64)> = effective_tip.clone();
         let mut forked = false;
         let mut chainable: Vec<AuditEntry> = Vec::new();
         for p in pending_entries {
@@ -505,24 +560,26 @@ impl AuditLogger {
         }
         chain.extend(chainable);
 
-        // Publish the rebuilt view.
-        state.disk_tip = disk_last.map(|l| (l.hash, l.seq));
-        state.on_disk_up_to = state.disk_tip.as_ref().map(|(_, seq)| *seq);
+        // Publish the rebuilt view. The seam is a valid tip even when every
+        // entry was purged, so sequence allocation never restarts at zero.
+        state.disk_tip = effective_tip.clone();
+        state.on_disk_up_to = effective_tip.as_ref().map(|(_, seq)| *seq);
         // Reloaded bytes count as durable.
         state.durable_up_to = state.on_disk_up_to;
         state.on_disk_end = match corrupt_at {
             Some(at) => at, // stop before unverified damage
             None => bytes.len() as u64,
         };
-        let (next_seq, seq_overflow) = match chain.last().map(|e| e.seq.checked_add(1)) {
-            Some(Some(next)) => (next, None),
-            // Sequence space exhausted: fail closed (appends stay pending).
-            Some(None) => (
-                0,
-                Some("audit store sequence number overflow at u64::MAX".to_string()),
-            ),
-            None => (0, None),
-        };
+        let (next_seq, seq_overflow) =
+            match effective_tip.as_ref().map(|(_, seq)| seq.checked_add(1)) {
+                Some(Some(next)) => (next, None),
+                // Sequence space exhausted: fail closed (appends stay pending).
+                Some(None) => (
+                    0,
+                    Some("audit store sequence number overflow at u64::MAX".to_string()),
+                ),
+                None => (0, None),
+            };
         state.next_seq = next_seq;
         state.conflict_island = island;
         state.store_broken = seq_overflow.or_else(|| {
@@ -911,7 +968,7 @@ impl AuditLogger {
     fn verify_persistent(&self, config: &PersistenceConfig) -> bool {
         // Snapshot under the state lock, then verify off-lock: scanning a
         // large store must not hold up every `log()`.
-        let (entries, seam, durable_up_to, on_disk_up_to, had_data) = {
+        let (entries, seam, snap_disk_tip, durable_up_to, on_disk_up_to, had_data) = {
             let state = self.lock_state();
             // Fail-closed latches short-circuit: repair() is required first.
             // A poisoned state update is untrusted until the next
@@ -922,6 +979,7 @@ impl AuditLogger {
             (
                 state.entries.clone(),
                 state.seam_hash.clone(),
+                state.disk_tip.clone(),
                 state.durable_up_to,
                 state.on_disk_up_to,
                 state.disk_tip.is_some() || state.on_disk_end > 0,
@@ -946,7 +1004,25 @@ impl AuditLogger {
             // Corrupt or conflicted store bytes: fail closed.
             _ => return false,
         };
-        let disk_tip_seq = disk_chain.last().map(|e| e.seq);
+        // Seam-only store: the seam anchor is the disk tip, and with no
+        // surviving entry to link to it the watermark checks below cannot
+        // catch a tampered seq/hash. Bind it to the snapshot tip instead: a
+        // seam appearing or changing under an open logger is not adopted by
+        // `verify()` (a fresh open re-derives it under the sidecar lock).
+        if disk_chain.is_empty() {
+            if let Some(seam) = &scan.seam {
+                match &snap_disk_tip {
+                    Some((hash, seq)) if *hash == seam.hash && *seq == seam.seq => {}
+                    _ => return false,
+                }
+            }
+        }
+        // With a head seam and no surviving entries the anchor itself is the
+        // store's tip; watermarks may legitimately point at that sequence.
+        let disk_tip_seq = disk_chain
+            .last()
+            .map(|e| e.seq)
+            .or_else(|| scan.seam.as_ref().map(|s| s.seq));
         // Index the disk chain once: a per-entry linear search is O(nÂ²).
         let disk_by_seq: std::collections::HashMap<u64, &AuditEntry> =
             disk_chain.iter().map(|e| (e.seq, *e)).collect();
@@ -1383,6 +1459,162 @@ impl AuditLogger {
         Ok(report)
     }
 
+    /// Purge expired entries from a persistent store.
+    ///
+    /// Automatic trigger: this runs once when a store is opened
+    /// ([`with_store`](Self::with_store) and its variants). Operators can also
+    /// schedule it with this method, or use [`purge_expired_at`](Self::purge_expired_at)
+    /// for a deterministic cutoff. Entries whose age is greater than or equal
+    /// to `StoreOptions::retention_period` (90 days by default) are removed
+    /// from the head of the chain in one prefix. `Some(Duration::ZERO)`
+    /// disables purging.
+    ///
+    /// Purging preserves hash-chain integrity: the removed prefix is replaced
+    /// by a head [`SeamRecord`] retaining the last purged entry's hash and
+    /// sequence, so surviving entries keep their original links and `verify()`
+    /// still succeeds. Purged lines are archived to a synced sibling file
+    /// before the store is atomically rewritten (disable with
+    /// `StoreOptions::archive_purged`).
+    ///
+    /// Fails closed with [`PersistenceError::RepairRequired`] for a damaged
+    /// store, [`ConflictUnresolved`](PersistenceError::ConflictUnresolved) for
+    /// a conflict island, [`FlushIncomplete`](PersistenceError::FlushIncomplete)
+    /// when pending entries could not be drained first, and
+    /// [`Closed`](PersistenceError::Closed) after `close()`. Memory-only
+    /// loggers return [`NoStore`](PersistenceError::NoStore). Returns a no-op
+    /// report on a healthy store with nothing expired.
+    ///
+    /// The sidecar lock is held for the whole operation. Appends made by this
+    /// logger serialize on the state lock; appends by other loggers are
+    /// adopted (delta-read) before the rewrite so watermarks, the disk tip,
+    /// and the next sequence always describe the file being purged.
+    pub fn purge_expired(&self) -> Result<PurgeReport, PersistenceError> {
+        self.purge_at(SystemTime::now())
+    }
+
+    /// Same as [`purge_expired`](Self::purge_expired) with an explicit
+    /// `now`, for scheduled jobs that need a reproducible cutoff and for
+    /// boundary tests. Uses the logger's configured retention period.
+    pub fn purge_expired_at(&self, now: SystemTime) -> Result<PurgeReport, PersistenceError> {
+        self.purge_at(now)
+    }
+
+    fn purge_at(&self, now: SystemTime) -> Result<PurgeReport, PersistenceError> {
+        let config = self.persistence.as_ref().ok_or(PersistenceError::NoStore)?;
+        let _l0 = SidecarLock::acquire(&config.path, config.options.lock_timeout)
+            .map_err(|err| PersistenceError::Store(format!("cannot lock audit store: {err}")))?;
+        let mut state = self.lock_state();
+        self.purge_locked(config, &mut state, now)
+    }
+
+    /// Purge body for [`purge_at`](Self::purge_at); the caller holds the
+    /// sidecar lock and the state lock.
+    fn purge_locked(
+        &self,
+        config: &PersistenceConfig,
+        state: &mut AuditState,
+        now: SystemTime,
+    ) -> Result<PurgeReport, PersistenceError> {
+        if state.closed {
+            return Err(PersistenceError::Closed);
+        }
+        if state.store_broken.is_some() {
+            return Err(PersistenceError::RepairRequired {
+                detail: state
+                    .store_broken
+                    .clone()
+                    .unwrap_or_else(|| "store damaged".to_string()),
+            });
+        }
+        if !state.conflict_island.is_empty() {
+            return Err(PersistenceError::ConflictUnresolved {
+                conflicts: Self::sorted(&state.conflict_island),
+            });
+        }
+        // Re-anchor a poisoned state before trusting its watermarks.
+        if state.needs_re_anchor {
+            state.needs_re_anchor = false;
+            if let Err(detail) = Self::load_disk_state(config, state, self.window(), false) {
+                let detail = detail.to_string();
+                state.store_broken = Some(detail.clone());
+                return Err(PersistenceError::RepairRequired { detail });
+            }
+        }
+        // Pending entries are never eligible for purging; drain them first so
+        // the in-memory view and the rewritten file agree on what is durable.
+        let pending_before = state.pending_count(true);
+        if pending_before > 0 {
+            let drained = self.flush_locked(config, state)?;
+            if drained < pending_before {
+                return Err(PersistenceError::FlushIncomplete {
+                    resolved: drained,
+                    unresolved: pending_before - drained,
+                    detail: "pending entries could not be drained before purging".to_string(),
+                });
+            }
+        }
+        // Adopt entries other loggers appended since this logger last synced,
+        // unconditionally (not only when pending entries were drained):
+        // `purge_store` below reads the file fresh, so without this the
+        // rewrite would jump `on_disk_end` past unadopted entries while
+        // `disk_tip`/`next_seq` stayed stale, and the next append here would
+        // reuse their sequence number and fork the chain. A shrink or other
+        // delta damage latches fail-closed exactly as in `flush_locked`.
+        if let Err(detail) = sync_delta(config, state, self.max_entries) {
+            state.store_broken = Some(detail.clone());
+            return Err(PersistenceError::RepairRequired { detail });
+        }
+        if !state.conflict_island.is_empty() {
+            return Err(PersistenceError::ConflictUnresolved {
+                conflicts: Self::sorted(&state.conflict_island),
+            });
+        }
+
+        let Some(report) = purge_store(
+            &config.path,
+            config.options.retention(),
+            now,
+            config.options.archive_purged,
+        )?
+        else {
+            return Ok(PurgeReport {
+                purged_entries: 0,
+                anchor_seq: state.disk_tip.as_ref().map(|(_, s)| *s).unwrap_or(0),
+                anchor_hash: state.tip_hash(),
+                purged_through: None,
+                archive: None,
+                store_len: state.on_disk_end,
+            });
+        };
+
+        // Every purged entry is the oldest on-disk entry, so dropping all
+        // entries at or below the anchor leaves exactly the surviving window.
+        state.entries.retain(|e| e.seq > report.anchor_seq);
+        // The in-memory seam is what the *first window entry* links to. With a
+        // small window that can be a newer evicted entry, not the purge anchor:
+        // derive it from the window itself so eviction and retention compose.
+        state.seam_hash = Some(
+            state
+                .entries
+                .first()
+                .map(|e| e.previous_hash.clone())
+                .unwrap_or_else(|| report.anchor_hash.clone()),
+        );
+        state.on_disk_end = report.store_len;
+        // The anchor was already on disk and confirmed durable; watermarks
+        // and the next sequence are unchanged. Recompute only the window bound
+        // counters so `has_pending()`/`verify()` stay consistent.
+        state.pending = state
+            .entries
+            .iter()
+            .filter(|e| !state.on_disk_up_to.map(|o| e.seq <= o).unwrap_or(false))
+            .count();
+        state.faulted = false;
+        state.needs_re_anchor = false;
+        state.store_broken = None;
+        Ok(report)
+    }
+
     /// Conflict set sorted by `(seq, hash)` (canonical order).
     fn sorted(entries: &[AuditEntry]) -> Vec<AuditEntry> {
         let mut list = entries.to_vec();
@@ -1500,8 +1732,14 @@ impl AuditLogger {
         // 3. Quarantine before any store mutation.
         let _captured = capture_tail(&config.path, &island_bytes)?;
 
-        // 4. Atomic rewrite with accepted lines only (byte-identical).
+        // 4. Atomic rewrite with accepted lines only (byte-identical),
+        //    preserving a retention seam so the surviving chain stays linked.
         let mut accepted: Vec<u8> = Vec::new();
+        if let Some(seam) = &scan.seam {
+            let mut line = serialize_seam(seam)?;
+            line.push(b'\n');
+            accepted.extend_from_slice(&line);
+        }
         for line in &scan.lines {
             if line.role == LineRole::Accepted {
                 accepted.extend_from_slice(&line.raw);

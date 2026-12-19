@@ -541,9 +541,10 @@ let logger = AuditLogger::with_store_and_options("var/audit.jsonl", None, option
 | `<path>.lock` | Cross-process sidecar lock; created on first use, never deleted |
 | `<path>.quarantine-<unix_ms>` | Invalid tail captured by `repair()`; preserved, never deleted by the SDK |
 | `<path>.quarantine-<unix_ms>.part` | In-flight or interrupted capture artifacts; classified and preserved |
-| `.<name>.rewrite-<pid>.tmp` | Hidden temp file for the atomic rewrite in `resolve_conflicts(Discard)` |
+| `<path>.archive-<unix_ms>.jsonl` | Retention archive: purged lines exported (via a `.jsonl.part` staging file) before a purge rewrite; preserved, never deleted by the SDK |
+| `.<name>.rewrite-<pid>-<ms>-<n>.tmp` | Hidden temp file for atomic rewrites (retention purge, `resolve_conflicts(Discard)`); removed on failure, swept when stale under the sidecar lock |
 
-On Unix the store, lock, and quarantine files are created owner-only
+On Unix the store, lock, quarantine, and archive files are created owner-only
 (`0600`), an existing loose file is tightened on the next write, and a
 symlinked (or swapped) store or lock path is refused on every reopen. Lock
 acquisition is bounded (five seconds by default, configurable through
@@ -557,25 +558,35 @@ the whole file. Anyone able to write the store can rewrite every line with
 recomputed hashes and the result verifies on a fresh open; rolling back to an
 older complete file also verifies; and a tail truncation landing exactly on a
 line boundary is indistinguishable from a shorter valid chain on a fresh open.
-What is detected: any damage or gap in the prefix, missing head lines (the
-first line must be genesis), a torn final line (including a missing trailing
-newline), and any edit that does not re-hash the whole chain. Against a local
+For a seam-free store, missing head lines are detected (the first line must be
+genesis). After a retention purge the first line is instead a seam record, and
+the seam is unauthenticated: deleting head lines and inserting a fabricated
+seam that links the first surviving entry is indistinguishable from a
+legitimate purge on a fresh open, and a seam-only store's anchor cannot be
+authenticated from the file alone (seam validation — canonical lowercase hash,
+`purged_entries == seq + 1`, valid timestamp — catches accidental metadata
+damage, not a deliberate rewrite that satisfies the invariants). What is
+detected in seam-free and surviving-chain bytes alike: damage or gaps in the
+surviving prefix, a torn final line (including a missing trailing newline),
+and any edit that does not re-hash the whole surviving chain. Against a local
 writer, key the chain (HMAC) or anchor the head hash outside the store; that is
 outside this release.
 
 **Startup and recovery.** Construction scans the store and accepts only lines
-that continue the hash chain from genesis: the first line must be the genesis
-entry (sequence 0, empty previous hash), so a store whose head lines were
-deleted fails closed as truncated at every in-memory window size. Entries
-restored from disk count as `Durable`. A corrupt or truncated store fails
-closed: `verify()` returns `false`, appends stay in memory as `Pending`, and no
-store bytes are modified until `repair()` quarantines the invalid tail and
-truncates it only after re-validation. A head-deleted store is refused by
-`repair()` instead: the remaining evidence is never destroyed and the chain is
-never silently re-rooted. `StoreOptions::strict_open` makes opening return
-`PersistenceError` instead of opening fail-closed. Entries written by another
-process while this logger was offline are adopted on the next durable
-operation. The memory-only default path never performs any I/O.
+that continue the hash chain from genesis — or, after a retention purge, from
+the head seam anchor: the first line must be the genesis entry (sequence 0,
+empty previous hash) or a valid seam record, so a seam-free store whose head
+lines were deleted fails closed as truncated at every in-memory window size.
+Entries restored from disk count as `Durable`. A corrupt or truncated store
+fails closed: `verify()` returns `false`, appends stay in memory as `Pending`,
+and no store bytes are modified until `repair()` quarantines the invalid tail
+and truncates it only after re-validation. A head-deleted seam-free store (or
+a damaged seam) is refused by `repair()` instead: the remaining evidence is
+never destroyed and the chain is never silently re-rooted by repair.
+`StoreOptions::strict_open` makes opening return `PersistenceError` instead of
+opening fail-closed. Entries written by another process while this logger was
+offline are adopted on the next durable operation. The memory-only default
+path never performs any I/O.
 
 **Concurrency.** Every durable operation acquires the sidecar lock before
 the in-process state lock (never the reverse). The store is designed for
@@ -613,6 +624,9 @@ With a store attached:
   entries persisted.
 - `log_durable()` appends one entry and `sync_all`s it before returning, and
   fails with `PersistenceError` when no durable entry can be allocated.
+- `purge_expired()` / `purge_expired_at(now)` remove entries older than the
+  configured retention period, archive them, install a head seam, and return a
+  `PurgeReport`. See "Retention and purging" below.
 - `close()` flushes and then refuses further durable appends; it is
   idempotent, and a failed close leaves the logger open for repair and retry.
 - `verify()` additionally scans the store file and fails closed on damaged,
@@ -635,18 +649,67 @@ Observe state with `persistence_mode()`, `entry_status(seq)`, `has_pending()`,
 `has_conflicts()`, `is_closed()`, and `conflicts()`; failures of the explicit
 operations surface as `PersistenceError`.
 
-#### Known non-conformance: audit retention (§22.3)
+#### Retention and purging (§22.3)
 
 AUDIT-COMPLIANCE-1.0 §22.3 (`docs/specs/AUDIT-COMPLIANCE-1.0.md`, lines
 1861-1865) requires configurable retention periods, a 90-day default, and
-automatic purging of expired entries.
+automatic purging that preserves hash-chain integrity. Durable stores
+(`AuditLogger::with_store`) implement all four requirements:
 
-Durable audit persistence is implemented (`AuditLogger::with_store`), but the
-Rust SDK still does not implement configurable retention or automatic purging:
-in-memory entries are bounded by `max_entries`, and persisted records —
-including quarantine artifacts created by `repair()` — accumulate on disk
-until an operator manages them explicitly. Retention support is tracked in
-https://github.com/microsoft/agent-governance-toolkit/issues/4721.
+- `StoreOptions::retention_period: Option<Duration>` sets the period; `None`
+  (the default) means **90 days**, and `Some(Duration::ZERO)` disables
+  purging. Entries are expired when their age is greater than or equal to the
+  period.
+- **Trigger:** purging runs automatically when a store is opened (construction
+  of `AuditLogger::with_store` and its variants), and on demand through
+  `logger.purge_expired()` or `logger.purge_expired_at(now)` so operators can
+  wire it into a scheduled job. Long-running processes should schedule the
+  explicit call: a store only auto-purges when it is opened.
+- **Chain integrity:** a purge removes only a contiguous, expired prefix of
+  the on-disk chain and replaces it with a first-line *seam record*
+  (`{"_seam":"audit-seam-v1", ...}`) carrying the last purged entry's hash and
+  sequence. Surviving entries keep their original `seq` and `previous_hash`,
+  so they link to the seam exactly as they did to the purged entry: `verify()`
+  still succeeds and sequence numbers never repeat. A store whose entire
+  history was purged is a valid seam-only chain; the next append continues
+  from the retained anchor. A seam may only appear as the first line; a
+  malformed seam fails closed and `repair()` refuses to re-root it.
+- **Archival (SHOULD):** before the store is rewritten, purged lines are
+  exported byte-identically to a sibling `<store>.archive-<unix_ms>.jsonl`,
+  content-synced, and reported in `PurgeReport::archive`. Disable with
+  `StoreOptions::archive_purged = false` when an external cold-storage
+  pipeline owns archival. Archived files are never deleted by this SDK.
+
+Purging holds the sidecar lock for the whole operation and first adopts
+appends made by other loggers (delta-read under the lock), so this logger's
+disk tip and next sequence describe the file being purged; appends through
+this logger serialize with the purge on the state lock. It drains pending
+entries first and never removes them, refuses damaged stores with
+`PersistenceError::RepairRequired` and conflicted stores with
+`ConflictUnresolved`, refuses a closed logger with `PersistenceError::Closed`,
+and performs no destructive operation when validation of the new store image
+fails. Automatic purge-on-open failures on an otherwise healthy store fail the
+constructor instead of silently opening with expired records in place; a store
+already damaged or conflicted keeps the existing non-strict fail-closed open.
+The `agt audit` CLI skips seam lines when reading a purged store.
+
+**Parity note.** The Python `FileAuditSink` rotates by file size
+(`max_file_size`) and does not implement time-based retention; it has no seam
+mechanism. The Rust durable store is the first port to implement §22.3, so
+there is no cross-language retention parity yet. Size-based rotation remains
+the Python-only behavior.
+
+**Remaining limitations.** Timestamps are second-granularity ISO-8601, so
+sub-second retention periods are not meaningful in production; configure
+retention in days. The chain is unkeyed: a writer who can rewrite the whole
+store can also rewrite the seam. Quarantine and archive artifacts are retained
+on disk and are not themselves subject to retention; an operator must manage
+them. Because a purge shortens the file, an already-open logger in another
+process sees its cached read offset invalidated and fails closed until it is
+reopened; schedule purges when the store is quiescent (the supported model is
+one writer process at a time). Purge-on-open runs with the real clock, so a
+long-running process still needs a scheduled `purge_expired()` call to purge
+entries that expire after startup.
 
 ### Identity (`identity.rs`)
 
